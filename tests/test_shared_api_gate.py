@@ -70,6 +70,7 @@ class SharedGateTests(unittest.TestCase):
             with first.request():second.run(lambda:(calls.append(1) or {'code':0}))
             self.assertEqual(calls,[1])
 
+    @unittest.skipUnless((Path.home()/'Library/Application Support/CANOTWAIT/QianchuanAgent/agent/request_gate.py').is_file(), 'External QianchuanAgent bridge is not installed')
     def test_agent_adapter_and_clip_gate_share_cooldown_and_migrate_old_wait(self):
         import sys,hashlib
         agent=Path.home()/'Library/Application Support/CANOTWAIT/QianchuanAgent'
