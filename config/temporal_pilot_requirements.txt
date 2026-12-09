@@ -1,0 +1,5 @@
+# Isolated pilot environment; tested on Python 3.12/macOS arm64.
+temporalio==1.37.0
+imageio-ffmpeg==0.8.2
+av==19.0.2
+numpy==2.5.5

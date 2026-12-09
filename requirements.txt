@@ -1,0 +1,2 @@
+# Unified editable installation; supersedes separate historical core pins.
+-e .[all]

@@ -1,0 +1,7 @@
+{
+  "processor": "speech_sentence_pause_v2",
+  "selection": "provider_sentences_and_measured_pauses",
+  "semantic_media": "text_only",
+  "visual_media": "images_only",
+  "automatic_resume": false
+}

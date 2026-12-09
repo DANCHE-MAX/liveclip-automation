@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "liveclip-automation"
+version = "0.1.0"
+description = "Live recording acquisition, local clipping, Feishu delivery and Qianchuan material promotion"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["imageio-ffmpeg==0.8.2", "av==19.0.2", "numpy==2.5.5"]
+
+[project.optional-dependencies]
+clip = ["temporalio==1.37.0", "faster-whisper==1.2.1", "tos==2.9.3"]
+material = ["playwright==1.65.3"]
+reports = ["openpyxl==3.1.5", "pillow==13.0.0"]
+all = ["temporalio==1.37.0", "faster-whisper==1.2.1", "tos==2.9.3", "playwright==1.65.3", "openpyxl==3.1.5", "pillow==13.0.0"]
+
+[project.scripts]
+liveclip = "liveclip.project_cli:main"
+
+[tool.setuptools.packages.find]
+include = ["liveclip*", "scripts*"]
+exclude = ["tests*", "data*", "outputs*"]
+
+[tool.setuptools.package-data]
+"liveclip.weekly_material" = ["web/*.html", "web/*.css", "web/*.js"]
+scripts = ["*.cjs", "*.mjs", "tagging/*.cjs"]

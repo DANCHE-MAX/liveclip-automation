@@ -1,0 +1,7 @@
+{
+  "enabled": false,
+  "cleanup_minutes": [
+    0,
+    30
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "version": "topic_original_cloud_v1",
+  "enabled": false,
+  "profile": "liveclip-delivery",
+  "app_id": "REPLACE_APP_ID",
+  "chat_id": "REPLACE_CHAT_ID",
+  "group_name": "REPLACE_GROUP_NAME",
+  "recipient_open_id": "REPLACE_OPEN_ID",
+  "identity_probe_message": "REPLACE_MESSAGE_ID",
+  "folder_token": "",
+  "allowed_manifest": "REPLACE_MANIFEST_PATH",
+  "scheduler_enabled": false,
+  "bot_open_id": "REPLACE_BOT_OPEN_ID",
+  "cli_path": "/absolute/path/to/lark-cli",
+  "deliver_after_batch": true
+}

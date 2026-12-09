@@ -1,0 +1,7 @@
+{
+  "status": "paused_by_user",
+  "workflow_hold": true,
+  "manual_run_in_progress": false,
+  "manual_run_lease_until": null,
+  "reason": "Fresh checkout: configure and verify before enabling"
+}
