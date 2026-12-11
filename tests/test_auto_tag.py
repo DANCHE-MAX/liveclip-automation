@@ -75,3 +75,11 @@ class FactoryTests(unittest.TestCase):
    tagger=make_tagger(fixture.root/'tags.json',fixture.a,add)
    self.assertEqual(PostUpload(fixture.state,tagger=tagger,sleep=lambda _:None).process([fixture.clip],fixture.a)['status'],'complete')
   finally:fixture.doCleanups()
+
+class LocalCancellationTests(AutoTagTests):
+ def test_control_cancellation_before_ui_write_remains_retryable(self):
+  from liveclip.post_upload import WriteNotSent
+  def stopped(target):raise WriteNotSent('local pause before click')
+  with self.assertRaises(WriteNotSent):self.runner.run(self.target,self.read,stopped)
+  self.assertEqual(self.runner.run(self.target,self.read,self.write)['status'],'confirmed')
+  self.assertEqual(self.calls,1)

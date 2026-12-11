@@ -17,6 +17,10 @@ ACCOUNTS = ['1799551556946955', '1795124141125659']
 class Blocked(RuntimeError):
     pass
 
+class WriteNotSent(Blocked):
+    """A local guard prevented transport; no platform request was sent."""
+    pass
+
 class TagHandoff(Blocked):
     def __init__(self,message,account,sha,video,before_unknown,reconcile_only=False):
         super().__init__(message)
@@ -250,8 +254,11 @@ class OfficialAdapter:
             with self.pacer.request() as slot:
                 from urllib.parse import urlsplit
                 slot.describe(req.get_method(),urlsplit(req.full_url).path,'clip_post_upload')
+                if body is not None and getattr(self,'before_write',None):self.before_write()
                 with urllib.request.urlopen(req, timeout=40) as response: result = json.load(response)
                 slot.result(result)
+        except WriteNotSent:
+            raise
         except Exception as exc:
             raise Blocked('official request failed: ' + type(exc).__name__) from None
         if body is not None and isinstance(result, dict) and result.get('request_id') and 'code' in result:
@@ -409,6 +416,7 @@ class OfficialAdapter:
             with self.pacer.request() as slot:
                 from urllib.parse import urlsplit
                 slot.describe(req.get_method(),urlsplit(req.full_url).path,'clip_post_upload')
+                if getattr(self,'before_write',None):self.before_write()
                 with urllib.request.urlopen(req, timeout=40) as response: result = json.load(response)
                 slot.result(result)
             cover_id = (result.get('data') or {}).get('id')

@@ -4,5 +4,10 @@
   "plan": "1797385644951627",
   "active_keys": [],
   "authorized_source_sha256": [],
-  "upload_concurrency": 2
+  "upload_concurrency": 2,
+  "unattended": {
+    "version": 1,
+    "enabled": false,
+    "authorization": "REPLACE_WITH_EXPLICIT_AUTHORIZATION"
+  }
 }

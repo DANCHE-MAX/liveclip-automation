@@ -1,22 +1,25 @@
 """Official API adapter for a single authorized destination; UI only for tags."""
 import json,urllib.request,uuid
 from pathlib import Path
-from .material_worker import ACCOUNT,PLAN,config
-from .post_upload import OfficialAdapter,PostUpload,Blocked
+from .material_worker import ACCOUNT,PLAN,config,job_admitted
+from .post_upload import OfficialAdapter,PostUpload,Blocked,WriteNotSent
 from .qianchuan_auth import load_service,verified_token,APP_ID
 from .auto_tag import AutoTag
+from .material_retention import create_adapter
 
 class Backend:
  def __init__(self,root,browser):self.root=Path(root);self.browser=browser
  def preflight(self,j):
-  if not config(self.root).get('enabled'):raise Blocked('Material worker paused')
+  self.writable(j)
+  return self.readonly_preflight(j)
+ def readonly_preflight(self,j):
   if (j['account'],j['plan'])!=(ACCOUNT,PLAN):raise Blocked('Scope mismatch')
   self.browser.login_check()
   with urllib.request.urlopen('http://127.0.0.1:8081/health',timeout=10) as r:health=json.load(r)
   # The deployed bridge exposes app_id; do not accept a different credential service.
   if health.get('ok') is not True or str(health.get('app_id'))!=APP_ID:raise Blocked('Credential bridge health/application mismatch')
-  self.api=OfficialAdapter(verified_token(load_service(),[ACCOUNT]))
-  if j.get('operation')!='upload_tag_only':self.detail(j)
+  self.api=create_adapter(self.root,verified_token(load_service(),[ACCOUNT]))
+  if j.get('operation')!='upload_tag_only':return self.detail(j)
  def upload_backend(self):
   # Called on the coordinator after health/probe; no Playwright in pool threads.
   child=Backend(self.root,None);child.api=OfficialAdapter(self.api.token)
@@ -39,16 +42,24 @@ class Backend:
      previous=db.execute('SELECT status FROM tasks WHERE account=? AND sha256=?',(ACCOUNT,j['sha256'])).fetchone()
     if previous and previous[0] not in ('pending',):raise Blocked('Prior upload ledger exists but official lookup is empty; reconcile only')
   return {**rows[0],'request_id':r['request_id']} if rows else None
- def writable(self):
-  if not config(self.root).get('enabled'):raise Blocked('Material worker paused')
+ def writable(self,j=None):
+  from .workflow_locks import check_control
+  from .production_pipeline import policy
+  check_control(self.root);cfg=config(self.root)
+  if not cfg.get('enabled') or cfg.get('production_only') and not policy(self.root):raise Blocked('Material worker paused')
+  if j is not None and ((j['account'],j['plan'])!=(ACCOUNT,PLAN) or not job_admitted(cfg,j)):raise Blocked('Material authorization revoked or isolated')
+ def write_guard(self,j):
+  try:self.writable(j)
+  except Exception as e:raise WriteNotSent(type(e).__name__+': local control stopped request') from None
  def upload(self,j):
-  self.writable()
+  self.write_guard(j)
   boundary='----Liveclip'+uuid.uuid4().hex;body=bytearray()
   for k,v in {'advertiser_id':ACCOUNT,'upload_type':'UPLOAD_BY_FILE','video_signature':j['md5'],'filename':'直播切片_'+j['sha256'][:16]+'.mp4'}.items():body.extend(('--'+boundary+'\r\nContent-Disposition: form-data; name="'+k+'"\r\n\r\n'+v+'\r\n').encode())
   body.extend(('--'+boundary+'\r\nContent-Disposition: form-data; name="video_file"; filename="clip.mp4"\r\nContent-Type: video/mp4\r\n\r\n').encode());body.extend(Path(j['path']).read_bytes());body.extend(('\r\n--'+boundary+'--\r\n').encode())
   req=urllib.request.Request('https://ad.oceanengine.com/open_api/2/file/video/ad/',data=bytes(body),headers={'Access-Token':self.api.token,'Content-Type':'multipart/form-data; boundary='+boundary},method='POST')
   with self.api.pacer.request() as slot:
    slot.describe('POST','/open_api/2/file/video/ad/','material_worker')
+   self.write_guard(j)
    with urllib.request.urlopen(req,timeout=90) as response:r=json.load(response)
    slot.result(r)
   return r
@@ -65,7 +76,7 @@ class Backend:
   if '切片' not in (initial.get('tags') or []) and (not old or old['status']=='new'):
    prepared=self.browser.prepare({**target,'filename':initial.get('filename')},initial.get('tags'))
   def add(t):
-   self.writable();self.browser.submit({**t,'filename':initial.get('filename')})
+   self.write_guard(j);self.browser.submit({**t,'filename':initial.get('filename')})
   return AutoTag(ledger).run(target,read,add,observe=lambda t:{**t,'tags':prepared['tags'],'evidence':prepared['evidence']})
  def detail(self,j):
   r=PostUpload._detail(self.api,ACCOUNT,PLAN,j.get('before_ids',[]))
@@ -86,7 +97,8 @@ class Backend:
   self.api.reconcile_detail(ACCOUNT,PLAN,self.detail(j),[j['video_id']])
   return {'request_id':r['request_id'],'material_id':j['material_id'],'video_id':j['video_id'],'retained':True}
  def cover(self,j):
-  self.writable();return self.api.cover(self.clip(j),ACCOUNT)
+  self.write_guard(j);self.api.before_write=lambda:self.write_guard(j)
+  return self.api.cover(self.clip(j),ACCOUNT)
  def append(self,j):
-  if not config(self.root).get('enabled'):raise Blocked('Material worker paused before append')
+  self.write_guard(j);self.api.before_write=lambda:self.write_guard(j)
   return self.api.append(ACCOUNT,PLAN,j['video_id'],j['cover_id'])

@@ -1,72 +1,54 @@
 #!/usr/bin/env python3
 """Persistent serial worker, status and launchd management for approved clips."""
-import argparse,fcntl,json,os,plistlib,subprocess,sys,time,signal
+import argparse,json,os,plistlib,subprocess,sys,time,signal
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT))
-from liveclip.material_worker import Queue,process,config,enqueue_report,upload_batch
+from liveclip.material_worker import Queue,config,enqueue_report,job_admitted
 from liveclip.material_browser import Browser,NeedsLogin
 from liveclip.material_backend import Backend
 from liveclip.doubao_audio import atomic_json
 DATA=ROOT/'data/material_worker';LABEL='com.canotwait.liveclip.material-worker'
 
-def notify_login():
- # Local notification only. No Feishu or other external messaging.
- subprocess.run(['osascript','-e','display notification "请在专用 Chrome 窗口完成 LJ 千川登录，完成后队列会自动继续。" with title "切片素材队列需要登录"'],capture_output=True)
-
 def run(once=False):
+ from liveclip.material_unattended import try_worker_lock,activate,cycle
  stop=[False]
  signal.signal(signal.SIGTERM,lambda *_:stop.__setitem__(0,True))
  DATA.mkdir(parents=True,exist_ok=True)
- with (DATA/'worker.lock').open('a') as lock:
-  try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-  except BlockingIOError:raise SystemExit('worker_already_running')
-  q=Queue(DATA);browser=Browser(DATA/'chrome-profile');backend=Backend(ROOT,browser);last_browser=0;login_notified=False
-  try:
-   while True:
-    state={'pid':os.getpid(),'checked_at':time.time(),'status':'paused'}
-    if config(ROOT).get('enabled'):
-     try:
-      if time.time()-last_browser>60:
-       browser.login_check();last_browser=time.time();login_notified=False
-      state['status']='idle'
-      cfg=config(ROOT)
-      def admitted(j):
-       allowed=cfg.get('active_keys');only=cfg.get('validation_only_key')
-       return j['key'] in allowed if allowed is not None else not only or j['key']==only
-      candidates=[j for j in q.all() if admitted(j) and j['status'] not in ('complete','tag_complete','upload_ready') and not j.get('video_id') and j.get('next_at',0)<=time.time()]
-      if candidates and not stop[0]:
-       atomic_json(DATA/'status.json',{**state,'status':'processing','stage':'parallel_upload','upload_concurrency':cfg.get('upload_concurrency',1)})
-       backend.preflight(candidates[0])
-       def factory():
-        child=backend.upload_backend();child.preflight=child.upload_preflight;return child
-       upload_batch(q,[j['key'] for j in candidates],factory,cfg.get('upload_concurrency',1))
-      for j in q.all():
-       if stop[0]:break
-       cfg=config(ROOT);allowed=cfg.get('active_keys')
-       if allowed is not None and j['key'] not in allowed:continue
-       only=cfg.get('validation_only_key')
-       if allowed is None and only and j['key']!=only:continue
-       if j['status'] in ('complete','tag_complete') or j.get('next_at',0)>time.time():continue
-       atomic_json(DATA/'status.json',{**state,'status':'processing','job':j['key']})
-       result=process(q,j['key'],backend);state.update(status=result['status'],job=j['key'],error=result.get('error'))
-       # One job per tick; shared API pacing remains authoritative.
-       break
-     except NeedsLogin as e:
-      state.update(status='needs_login',error=str(e))
-      if not login_notified:notify_login();login_notified=True
-     except Exception as e:
-      state.update(status='blocked',error=str(e) if isinstance(e,RuntimeError) else type(e).__name__)
-      # Reopen only our own crashed/closed profile on the next tick.
-      if type(e).__name__ in ('TargetClosedError','Error'):
-       try:browser.close()
-       except Exception:browser.context=None
-      last_browser=0
-    rows=q.all();state['counts']={s:sum(j['status']==s for j in rows) for s in sorted(set(j['status'] for j in rows))};state['checked_at']=time.time();atomic_json(DATA/'status.json',state)
-    if once or stop[0] or (DATA/'reload_requested').exists():
-     (DATA/'reload_requested').unlink(missing_ok=True)
-     break
-    time.sleep(15)
-  finally:browser.close()
+ while not stop[0]:
+  with try_worker_lock(ROOT) as acquired:
+   if not acquired:
+    atomic_json(DATA/'service_status.json',{'status':'waiting_for_existing_worker','pid':os.getpid(),'checked_at':time.time(),'writes':0})
+    if once:return
+   else:
+    activate(ROOT)
+    q=Queue(DATA);browser=Browser(DATA/'chrome-profile');backend=Backend(ROOT,browser)
+    atomic_json(DATA/'service_status.json',{'status':'running','pid':os.getpid(),'checked_at':time.time(),'lock_acquired_at':time.time()})
+    try:
+     while not stop[0]:
+      try:state=cycle(ROOT,q,backend)
+      except Exception as e:
+       state={'status':'needs_login' if isinstance(e,NeedsLogin) else 'blocked','error':str(e)[:200] if isinstance(e,(RuntimeError,ValueError)) else type(e).__name__}
+       if type(e).__name__ in ('TargetClosedError','Error'):
+        try:browser.close()
+        except Exception:browser.context=None
+      rows=q.all();cfg=config(ROOT)
+      state['authorized_pending']=sum(job_admitted(cfg,j) and j['status'] not in ('complete','tag_complete') for j in rows)
+      state.update(pid=os.getpid(),checked_at=time.time(),execution_owner='unattended_worker',counts={s:sum(j['status']==s for j in rows) for s in sorted(set(j['status'] for j in rows))})
+      atomic_json(DATA/'status.json',state)
+      # Persistent notifications are local and deduplicated across restarts.
+      if state['status'] in ('needs_login','blocked'):
+       path=DATA/'attention.json';old=json.loads(path.read_text()) if path.exists() else {}
+       signature=[state['status'],state.get('error'),state.get('key')]
+       if old.get('signature')!=signature or time.time()-old.get('at',0)>=3600:
+        atomic_json(path,{'signature':signature,'at':time.time(),'state':state})
+        message='请在专用 Chrome 完成 LJ 登录，后台将自动恢复。' if state['status']=='needs_login' else '追投后台正在核对异常并自动退避续跑，详情见素材队列状态。'
+        subprocess.run(['osascript','-e','display notification '+json.dumps(message,ensure_ascii=False)+' with title "切片追投自动化"'],capture_output=True,timeout=10)
+      if once or stop[0] or (DATA/'reload_requested').exists():
+       (DATA/'reload_requested').unlink(missing_ok=True);return
+      time.sleep(15)
+    finally:browser.close()
+    return
+  time.sleep(15)
 
 def install():
  DATA.mkdir(parents=True,exist_ok=True);logs=DATA/'logs';logs.mkdir(exist_ok=True)

@@ -101,15 +101,22 @@ class Discovery:
             if manifest.exists():
                 existing=read(manifest);processor=existing.get('processor')
                 if {k:v for k,v in existing.items() if k!='processor'}!=value or processor not in (None,'audio_grounded_v1','doubao_product_v1','speech_sentence_pause_v2'):raise ValueError('Existing handoff differs')
+                from ..production_pipeline import enroll_handoff
+                enroll_handoff(self.root,manifest)
                 from ..acquisition_cycle import record_handoff
                 record_handoff(self.root,source,sha,manifest)
                 return str(manifest)
             if target.exists() and read(target)!=journal:raise ValueError('Existing handoff journal differs')
             processor_config=self.root/'config/temporal_processor.json'
-            selected=read(processor_config).get('processor') if processor_config.exists() else 'audio_grounded_v1'
+            selected=read(processor_config).get('processor') if processor_config.exists() else 'speech_sentence_pause_v2'
             if selected not in ('audio_grounded_v1','doubao_product_v1','speech_sentence_pause_v2'):raise ValueError('Unknown configured processor')
             value['processor']=selected
-            atomic_json(target,journal);atomic_json(manifest,value)
+            atomic_json(target,journal)
+            from ..production_pipeline import reserve_handoff
+            reserve_handoff(self.root,value)
+            atomic_json(manifest,value)
+            from ..production_pipeline import enroll_handoff
+            enroll_handoff(self.root,manifest)
             from ..acquisition_cycle import record_handoff
             record_handoff(self.root,source,sha,manifest)
         return str(manifest)

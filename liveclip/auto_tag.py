@@ -6,7 +6,7 @@ A submitted/uncertain intent is readback-only on every subsequent run.
 import fcntl,json,re
 from pathlib import Path
 from .doubao_audio import atomic_json
-from .post_upload import ACCOUNTS,now
+from .post_upload import ACCOUNTS,now,WriteNotSent
 
 class TagBlocked(RuntimeError):pass
 
@@ -42,6 +42,9 @@ class AutoTag:
    if entry['status']!='new':raise TagBlocked('prior tag submission uncertain; readback only')
    entry.update(status='sending',intent_at=now());save()
    try:add(dict(target))
+   except WriteNotSent:
+    entry.setdefault('not_sent_intents',[]).append(entry.pop('intent_at'))
+    entry.update(status='new',error='local control prevented submission');save();raise
    except Exception:
     entry.update(status='uncertain',error='tag worker failed; inspect readback');save();raise TagBlocked(entry['error']) from None
    try:

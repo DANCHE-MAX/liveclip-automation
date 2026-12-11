@@ -70,3 +70,35 @@ class Tests(unittest.TestCase):
   with self.assertRaises(ValueError):enqueue_report(self.root,report)
   self.assertFalse(self.q.all())
 if __name__=='__main__':unittest.main()
+
+class RejectionTests(Tests):
+ def test_definite_rate_rejection_reconciles_then_retries_append(self):
+  key=self.job();b=Backend();calls=[]
+  def append(j):
+   calls.append(1)
+   if len(calls)==1:return {'code':40100,'request_id':'definite-rejection'}
+   b.calls.append('append');return {'code':0,'request_id':'accepted'}
+  b.append=append;process(self.q,key,b);process(self.q,key,b)
+  self.assertEqual(self.q.get(key)['status'],'complete');self.assertEqual(len(calls),2)
+  self.assertEqual(self.q.get(key)['rejected_attempts'][0]['response']['request_id'],'definite-rejection')
+ def test_definite_rate_rejection_reconciles_then_retries_upload(self):
+  key=self.job();b=Backend();calls=[];original=b.upload
+  def upload(j):
+   calls.append(1)
+   return {'code':40100,'request_id':'upload-rejected'} if len(calls)==1 else original(j)
+  b.upload=upload;process(self.q,key,b);process(self.q,key,b)
+  self.assertEqual(self.q.get(key)['status'],'complete');self.assertEqual(len(calls),2)
+ def test_rejected_without_request_id_stays_unknown(self):
+  key=self.job();b=Backend();calls=[]
+  def upload(j):calls.append(1);return {'code':40100}
+  b.upload=upload;process(self.q,key,b);process(self.q,key,b);self.assertEqual(len(calls),1)
+
+class LocalCancellationTests(Tests):
+ def test_locally_prevented_append_is_not_an_unknown_platform_write(self):
+  from liveclip.post_upload import WriteNotSent
+  key=self.job();b=Backend()
+  def cancelled(j):raise WriteNotSent('paused before transport')
+  b.append=cancelled;process(self.q,key,b)
+  self.assertFalse(self.q.get(key).get('append_intent'))
+  b.append=lambda j:(b.calls.append('append') or {'code':0,'request_id':'append'})
+  process(self.q,key,b);self.assertEqual(self.q.get(key)['status'],'complete')

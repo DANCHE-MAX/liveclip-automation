@@ -168,9 +168,13 @@ def boundary_flags(value):
  return flags
 
 def enum_pass(reference,actual,audit,units):
+ if audit.get('candidate_policy') in ('candidate_content_v4','candidate_content_recovery_v5','candidate_content_recovery_v6','candidate_content_v7'):
+  ids=audit.get('fact_ids',[]);known={u['id'] for u in units}
+  return (audit.get('program_gate',{}).get('status')=='accepted' and audit.get('decision')=='pass' and bool(ids) and len(set(ids))==len(ids) and set(ids)<=known and audit.get('opening')=='complete' and audit.get('ending')=='complete' and audit.get('topic')=='single_product' and audit.get('comparison')=='equivalent')
  desired={'decision':'pass','opening':'complete','ending':'complete','topic':'single_product','content':'product_only','comparison':'equivalent'}
  ids=audit.get('fact_ids',[]);lookup={u['id']:u['text'] for u in units}
- if not isinstance(ids,list) or not 2<=len(ids)<=len(units) or len(set(ids))!=len(ids) or any(i not in lookup for i in ids):return False
+ minimum_ids=1 if audit.get('program_evidence_version')=='evidence_only_text_v1' and len(audit.get('program_fact_groups',[]))>=2 else 2
+ if not isinstance(ids,list) or not minimum_ids<=len(ids)<=len(units) or len(set(ids))!=len(ids) or any(i not in lookup for i in ids):return False
  if len({normalize(lookup[i]) for i in ids})!=len(ids):return False
  return (all(audit.get(k)==v for k,v in desired.items()) and all(number(audit.get(k)) and 4<=audit[k]<=5 for k in ('information_score','completeness_score'))
   and not content_flags(reference) and not content_flags(actual) and not boundary_flags(reference) and not boundary_flags(actual) and similarity(reference,actual)>=.9)
@@ -191,6 +195,11 @@ def asr_comparison_contract(prompt,out,label):
 
 def review_text_enums(reference,actual,context,out,check,*,correction=None):
  import json,difflib
+ from .evidence_text_review import enabled as evidence_enabled,run as evidence_run
+ if evidence_enabled(out):
+  units=fact_units(actual['text']);ref,act=normalize(reference),normalize(actual['text'])
+  delta=[{'kind':tag,'reference':ref[a:b],'actual':act[x:y]} for tag,a,b,x,y in difflib.SequenceMatcher(None,ref,act,autojunk=False).get_opcodes() if tag!='equal']
+  return evidence_run(out,reference,actual['text'],'audit',check,seed_text),units,delta
  from .review_clip_contract import inputs
  context,correction,clip_rules=inputs(out,'audit_enums',reference,actual['text'],context,correction)
  units=fact_units(actual['text']);ref,act=normalize(reference),normalize(actual['text'])

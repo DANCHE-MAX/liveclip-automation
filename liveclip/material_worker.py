@@ -1,14 +1,27 @@
 """Whitelist-only downstream queue. Does not start clipping or discover old reports."""
-import fcntl,hashlib,json,os,sqlite3,time,uuid
+import fcntl,hashlib,json,os,sqlite3,time,uuid,functools
 from pathlib import Path
 
 ACCOUNT='1795124141125659'
 PLAN='1797385644951627'
 
+def using_media(operation):
+ @functools.wraps(operation)
+ def wrapped(q,*args,**kwargs):
+  with (q.root/'media_use.lock').open('a') as lock:
+   fcntl.flock(lock,fcntl.LOCK_SH)
+   return operation(q,*args,**kwargs)
+ return wrapped
+
+def admission_open(cfg):
+ from .material_unattended import admission_open as check
+ return check(cfg)
+
 def config(root):
  p=Path(root)/'config/material_worker.json'
  c=json.loads(p.read_text()) if p.exists() else {'enabled':False}
  if (c.get('enabled') or c.get('hold_reason')=='platform_40100_readback' or 'authorized_source_sha256' in c) and (c.get('account'),c.get('plan'))!=(ACCOUNT,PLAN):raise ValueError('Material worker scope changed')
+ if 'isolated_keys' in c and (not isinstance(c['isolated_keys'],list) or not all(isinstance(k,str) for k in c['isolated_keys'])):raise ValueError('Invalid material isolation whitelist')
  if 'authorized_source_sha256' in c:
   allowed=c['authorized_source_sha256']
   if not isinstance(allowed,list) or not all(isinstance(s,str) and len(s)==64 and set(s)<=set('0123456789abcdef') for s in allowed) or not isinstance(c.get('active_keys'),list) or not all(isinstance(k,str) for k in c['active_keys']):raise ValueError('Source admission requires an explicit valid key whitelist')
@@ -50,7 +63,7 @@ class Queue:
 
 def enqueue_report(root,report):
  cfg=config(root)
- if not cfg.get('enabled') and cfg.get('hold_reason')!='platform_40100_readback':return []
+ if not admission_open(cfg):return []
  r=json.loads(Path(report).read_text());clips=r.get('accepted')
  if r.get('status')!='complete' or not isinstance(clips,list):raise ValueError('Review incomplete')
  from datetime import datetime
@@ -63,8 +76,10 @@ def enqueue_report(root,report):
 def enqueue_verified_exports(root,clips,evidence):
  """Only called by the producer after verify_result and phase-9 publication."""
  cfg=config(root)
- if not cfg.get('enabled') and cfg.get('hold_reason')!='platform_40100_readback':return []
- clips=[c for c in clips if not cfg.get('activated_at') or c.get('published_at',0)>=cfg['activated_at']]
+ if not admission_open(cfg):return []
+ isolated=set(cfg.get('isolated_keys',[]))
+ clips=[c for c in clips if ACCOUNT+':'+PLAN+':'+c['sha256'] not in isolated and (not cfg.get('activated_at') or c.get('published_at',0)>=cfg['activated_at'])]
+ if not clips:return []
  q=Queue(Path(root)/'data/material_worker')
  keys=[q.enqueue(c['path'],c['sha256'],evidence) for c in clips]
  admit_source_exports(root,evidence,keys)
@@ -79,7 +94,9 @@ def admit_source_exports(root,evidence,keys):
  with path.with_suffix('.lock').open('a') as lock:
   fcntl.flock(lock,fcntl.LOCK_EX)
   cfg=config(root)
-  if not cfg.get('enabled') and cfg.get('hold_reason')!='platform_40100_readback':return
+  if not admission_open(cfg):return
+  keys=[k for k in keys if k not in cfg.get('isolated_keys',[])]
+  if not keys:return
   allowed=cfg.get('authorized_source_sha256',[])
   if not isinstance(allowed,list) or not all(isinstance(s,str) and len(s)==64 and set(s)<=set('0123456789abcdef') for s in allowed):raise ValueError('Source authorization malformed')
   if not allowed:return
@@ -96,6 +113,14 @@ def admit_source_exports(root,evidence,keys):
   atomic_json(proof.with_suffix('.json'),{'source_sha256':sha,'manifest':str(evidence),'manifest_sha256':hashlib.sha256(evidence.read_bytes()).hexdigest(),'keys':keys,'previous_active_keys':cfg['active_keys'],'intent_at':time.time()})
   cfg['active_keys']=merged;atomic_json(path,cfg)
 
+def reconcile_rejected(q,j,stage):
+ """Called only after fresh preflight and official absence readback."""
+ response=j.get(stage+'_response') or {}
+ if not j.get(stage+'_intent') or response.get('code') not in (40100,40102) or not response.get('request_id'):return j
+ history=[*j.get('rejected_attempts',[]),{'stage':stage,'intent':j[stage+'_intent'],'response':response,'reconciled_absent_at':time.time()}]
+ return q.update(j['key'],**{stage+'_intent':None,stage+'_response':None,'rejected_attempts':history})
+
+@using_media
 def upload_stage(q,key,backend):
  j=q.get(key)
  try:
@@ -107,6 +132,7 @@ def upload_stage(q,key,backend):
    j=q.update(key,**v)
   found=backend.lookup(j)
   if not found:
+   j=reconcile_rejected(q,j,'upload')
    if j.get('upload_intent'):raise RuntimeError('Upload uncertain; reconciliation only')
    save(status='uploading',upload_intent=time.time())
    response=backend.upload(j);save(upload_response=response)
@@ -118,6 +144,7 @@ def upload_stage(q,key,backend):
   save(status='tagging',video_id=found['id'],material_id=str(found['material_id']),upload_readback=found)
   return q.update(key,status='upload_ready',error=None,next_at=0)
  except Exception as e:
+  if type(e).__name__=='WriteNotSent':q.update(key,upload_intent=None,upload_response=None)
   return q.update(key,status='blocked',error=str(e) if isinstance(e,(RuntimeError,ValueError)) else type(e).__name__,api_error=getattr(e,'api_error',None),next_at=time.time()+600)
 
 def upload_batch(q,keys,backend_factory,concurrency=2):
@@ -135,6 +162,7 @@ def upload_batch(q,keys,backend_factory,concurrency=2):
   futures=[pool.submit(lambda k:upload_stage(q,k,backend_factory()),key) for key in selected]
   return [f.result() for f in futures]
 
+@using_media
 def process(q,key,backend):
  j=q.get(key)
  if j['status'] in ('complete','tag_complete'):return j
@@ -147,6 +175,7 @@ def process(q,key,backend):
   backend.preflight(j)
   found=backend.lookup(j)
   if not found:
+   j=reconcile_rejected(q,j,'upload')
    if j.get('upload_intent'):raise RuntimeError('Upload uncertain; reconciliation only')
    save(status='uploading',upload_intent=time.time())
    response=backend.upload(j);save(upload_response=response)
@@ -159,7 +188,7 @@ def process(q,key,backend):
   tagged=backend.tag(j)
   if tagged.get('status')!='confirmed':raise RuntimeError('Tag readback incomplete')
   if j.get('operation')=='upload_tag_only':
-   save(tag_readback=tagged,status='tag_complete',verified_at=time.time(),error=None,next_at=0)
+   save(tag_readback=tagged,status='tag_complete',verified_at=time.time(),error=None,api_error=None,next_at=0)
    return j
   save(tag_readback=tagged,status='checking_plan')
   current=backend.detail(j)
@@ -169,6 +198,7 @@ def process(q,key,backend):
   present=j['video_id'] in current['ids'] or backend.membership(j)
   if isinstance(present,dict):save(membership_readback=present)
   if not present:
+   j=reconcile_rejected(q,j,'append')
    if j.get('append_intent'):raise RuntimeError('Append uncertain; reconciliation only')
    if not j.get('cover_id'):
     if j.get('cover_intent'):raise RuntimeError('Cover uncertain; manual reconciliation needed')
@@ -188,9 +218,62 @@ def process(q,key,backend):
     membership=backend.membership(j)
     if not membership:raise RuntimeError('Append readback pending')
     save(membership_readback=membership)
-  save(status='complete',plan_readback=current,verified_at=time.time(),error=None,next_at=0)
+  save(status='complete',plan_readback=current,verified_at=time.time(),error=None,api_error=None,next_at=0)
  except Exception as e:
+  if type(e).__name__=='WriteNotSent':
+   stage={'uploading':'upload','cover_upload':'cover','appending':'append'}.get(j['status'])
+   if stage:
+    save(**{stage+'_intent':None,stage+'_response':None,'not_sent_attempts':[*j.get('not_sent_attempts',[]),{'stage':stage,'intent':j.get(stage+'_intent'),'at':time.time()}]})
   # No raw HTTP exception text, URLs, tokens or browser DOM stored here.
   detail=str(e) if isinstance(e,(RuntimeError,ValueError)) else type(e).__name__
-  save(status='needs_login' if type(e).__name__=='NeedsLogin' else 'blocked',error=detail,api_error=getattr(e,'api_error',None),plan_state=getattr(e,'plan_state',None),next_at=time.time()+600)
+  save(status='needs_login' if type(e).__name__=='NeedsLogin' else 'blocked',error=detail,error_type=type(e).__name__,api_error=getattr(e,'api_error',None),plan_state=getattr(e,'plan_state',None),next_at=time.time()+600)
  return j
+
+
+def enqueue_candidate_export(root,job,clip):
+ """Admit a real candidate SOP9 independently of ZIP/source completion.
+
+Keeps the exact existing account, plan, source and key whitelists. No API/UI
+work happens here; complete/unknown queue rows and old spools are never reset.
+ """
+ from .export_delivery import validate_publication
+ from .doubao_audio import atomic_json
+ from .clipping_sop import digest
+ root=Path(root).resolve();cfg=config(root);key=ACCOUNT+':'+PLAN+':'+clip['sha256']
+ if not admission_open(cfg):return {'status':'disabled','keys':[],'admitted':False}
+ if key in cfg.get('isolated_keys',[]):raise ValueError('Candidate material key is explicitly isolated')
+ validate_publication(root,job,clip)
+ if job['source_sha256'] not in cfg.get('authorized_source_sha256',[]):
+  from .production_pipeline import authorize_candidate
+  if not authorize_candidate(root,job):raise ValueError('Candidate source not authorized for material worker')
+  cfg=config(root)
+ out=Path(job['output'])/'product_v1';record=out/f'export_{clip["id"]:02d}.json';evidence=out/'candidate_publication'/f'{clip["id"]:02d}'/'delivery_manifest.json'
+ if cfg.get('activated_at') and record.stat().st_mtime<cfg['activated_at']:raise ValueError('Candidate export predates material activation')
+ q=Queue(root/'data/material_worker');key=q.enqueue(clip['path'],clip['sha256'],str(evidence));path=root/'config/material_worker.json'
+ with path.with_suffix('.lock').open('a') as lock:
+  fcntl.flock(lock,fcntl.LOCK_EX);cfg=config(root)
+  if not admission_open(cfg):return {'status':'queued_paused','keys':[key],'admitted':False}
+  if job['source_sha256'] not in cfg.get('authorized_source_sha256',[]) or key in cfg.get('isolated_keys',[]):raise ValueError('Candidate source/key authorization changed before admission')
+  if not isinstance(cfg.get('active_keys'),list):raise ValueError('Explicit material key whitelist required')
+  identity={'source_sha256':job['source_sha256'],'job_id':job['id'],'candidate_id':clip['id'],'clip_sha256':clip['sha256'],'manifest':str(evidence),'manifest_sha256':digest(evidence),'export_record_sha256':digest(record),'keys':[key]}
+  proof=root/'data/material_worker/source_admissions'/(digest(evidence)+'_candidate.json')
+  if proof.exists():
+   old=json.loads(proof.read_text())
+   if any(old.get(k)!=v for k,v in identity.items()):raise ValueError('Candidate material admission identity changed')
+  else:atomic_json(proof,{**identity,'previous_active_keys':cfg['active_keys'],'intent_at':time.time()})
+  if key not in cfg['active_keys']:
+   cfg['active_keys']=[*cfg['active_keys'],key];atomic_json(path,cfg)
+  if cfg.get('production_only'):
+   from .production_pipeline import enrolled
+   if enrolled(root,job) and key not in cfg.get('production_active_keys',[]):
+    cfg['production_active_keys']=[*cfg.get('production_active_keys',[]),key];atomic_json(path,cfg)
+ return {'status':q.get(key)['status'],'keys':[key],'admitted':True,'evidence':str(proof)}
+
+
+def job_admitted(cfg,job):
+ """Explicit isolation wins over any older active/validation whitelist."""
+ if job['key'] in cfg.get('isolated_keys',[]):return False
+ from .material_unattended import enabled as unattended_enabled
+ if cfg.get('production_only') and not unattended_enabled(cfg) and job['key'] not in cfg.get('production_active_keys',[]):return False
+ allowed=cfg.get('active_keys');only=cfg.get('validation_only_key')
+ return job['key'] in allowed if allowed is not None else not only or job['key']==only
