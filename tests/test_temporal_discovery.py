@@ -41,7 +41,7 @@ class DiscoveryTests(unittest.TestCase):
     def test_new_handoff_uses_quality_processor_and_old_handoff_stays_frozen(self):
         d=self.detector();source,sop,sha=self.video();manifest=Path(d.handoff(source,sop))
         value=json.loads(manifest.read_text())
-        self.assertEqual(value['processor'],'audio_grounded_v1')
+        self.assertEqual(value['processor'],'speech_sentence_pause_v2')
         self.assertEqual(d.handoff(source,sop),str(manifest))
         value.pop('processor');manifest.write_text(json.dumps(value))
         before=manifest.read_bytes();d.handoff(source,sop)
